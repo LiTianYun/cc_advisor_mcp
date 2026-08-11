@@ -1,4 +1,9 @@
-"""任务注册表:task_name → kimi session_id 的绑定,JSON 落盘持久化。"""
+"""对话注册表:CC 对话 session_id → kimi 会话 的绑定,JSON 落盘持久化。
+
+对话级绑定:一个 CC 对话(由 UserPromptSubmit hook 写入的 session_id 标识)
+对应一个 kimi 顾问会话;同一对话内多次 create 复用同一 kimi 会话
+(上下文延续省 token),显式 force_new 才新开。
+"""
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -7,16 +12,17 @@ from pathlib import Path
 
 @dataclass
 class TaskEntry:
-    """一个任务的绑定记录:中文任务名 ↔ kimi 会话 id。"""
+    """一条绑定记录:CC 对话 id ↔ kimi 会话 id + 会话名(展示用)。"""
+    cc_session_id: str
     task_name: str
-    session_id: str
+    session_id: str        # kimi 会话 id
     created_at: str
     status: str = "active"   # active | closed
     last_used: str = ""
 
 
 class TaskRegistry:
-    """绑定表:以 task_name 为键,落盘 JSON,server 重启可恢复。"""
+    """绑定表:以 cc_session_id 为键,落盘 JSON,server 重启可恢复。"""
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
@@ -35,8 +41,8 @@ class TaskRegistry:
             except Exception:
                 pass
             return
-        for name, d in raw.items():
-            self._tasks[name] = TaskEntry(**d)
+        for cc_sid, d in raw.items():
+            self._tasks[cc_sid] = TaskEntry(**d)
 
     def _save(self) -> None:
         """把绑定表原子写回磁盘(先写临时文件再替换)。"""
@@ -48,39 +54,64 @@ class TaskRegistry:
         )
         tmp.replace(self._path)
 
-    def create(self, task_name: str, session_id: str) -> TaskEntry:
-        """登记新任务;同名已存在抛 ValueError(提示复用)。"""
+    def create(self, cc_session_id: str, task_name: str,
+               kimi_session_id: str | None = None) -> TaskEntry:
+        """登记绑定或对话内复用。
+
+        - 该 CC 对话已有 active 绑定 → 复用:仅改名,不换 kimi 会话
+          (kimi_session_id 传不传都一样,省一次 start_session)
+        - 无绑定或已关闭 → 新建记录(需 kimi_session_id);旧 closed 记录被覆盖
+        """
+        cc_sid = cc_session_id.strip()
         name = task_name.strip()
+        if not cc_sid:
+            raise ValueError("cc_session_id 不能为空")
         if not name:
             raise ValueError("task_name 不能为空")
-        if name in self._tasks:
-            raise ValueError(f"任务已存在: {name} · 请复用(consult 带同一 task_id)")
+        existing = self._tasks.get(cc_sid)
+        if existing is not None and existing.status == "active":
+            # 对话级复用:同一对话内改名,不换 kimi 会话(上下文延续)
+            existing.task_name = name
+            self.touch(cc_sid)
+            return existing
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
-        entry = TaskEntry(task_name=name, session_id=session_id, created_at=now, last_used=now)
-        self._tasks[name] = entry
+        entry = TaskEntry(cc_session_id=cc_sid, task_name=name,
+                          session_id=kimi_session_id or "", created_at=now, last_used=now)
+        self._tasks[cc_sid] = entry
         self._save()
         return entry
 
-    def get(self, task_name: str) -> TaskEntry | None:
-        """按名字查绑定;不存在返回 None。"""
-        return self._tasks.get(task_name.strip())
+    def get(self, cc_session_id: str) -> TaskEntry | None:
+        """按 CC 对话 id 查绑定;不存在返回 None。"""
+        return self._tasks.get(cc_session_id.strip())
 
-    def touch(self, task_name: str) -> None:
-        """更新最后使用时间(consult 后调用);任务不存在时静默跳过。"""
-        entry = self._tasks.get(task_name.strip())
+    def find_by_name(self, task_name: str) -> TaskEntry | None:
+        """按会话名查绑定(显式 task_id 场景);同名多条时优先 active。"""
+        name = task_name.strip()
+        best: TaskEntry | None = None
+        for e in self._tasks.values():
+            if e.task_name == name:
+                if e.status == "active":
+                    return e
+                best = best or e
+        return best
+
+    def touch(self, cc_session_id: str) -> None:
+        """更新最后使用时间(consult 后调用);记录不存在时静默跳过。"""
+        entry = self._tasks.get(cc_session_id.strip())
         if entry:
             entry.last_used = time.strftime("%Y-%m-%dT%H:%M:%S")
             self._save()
 
     def list_tasks(self) -> list[dict]:
-        """全部任务(按创建时间倒序),dict 供 JSON 序列化。"""
+        """全部绑定(按创建时间倒序),dict 供 JSON 序列化。"""
         items = [asdict(e) for e in self._tasks.values()]
         items.sort(key=lambda d: d["created_at"], reverse=True)
         return items
 
-    def close(self, task_name: str) -> bool:
-        """标记任务完成;不存在返回 False。"""
-        entry = self._tasks.get(task_name.strip())
+    def close(self, cc_session_id: str) -> bool:
+        """标记该对话绑定完成;不存在返回 False。"""
+        entry = self._tasks.get(cc_session_id.strip())
         if not entry:
             return False
         entry.status = "closed"
