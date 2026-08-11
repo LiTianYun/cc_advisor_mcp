@@ -1,4 +1,4 @@
-"""对话注册表单测:创建/复用/查名/持久化/列表/关闭/损坏恢复。"""
+"""对话注册表单测:创建/复用/归档/查名/持久化/列表/关闭/损坏恢复/会话重绑。"""
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,12 @@ def test_create_and_get(tmp_path):
     assert reg.get("cc_dialog_1").session_id == "session_abc"
 
 
+def test_create_stores_goal(tmp_path):
+    reg = _reg(tmp_path)
+    reg.create("cc_dialog_1", "任务A", kimi_session_id="session_1", goal="目标内容")
+    assert reg.get("cc_dialog_1").goal == "目标内容"
+
+
 def test_active_reuse_renames_without_new_session(tmp_path):
     """对话级复用:同对话二次 create 改名但不换 kimi 会话(省 start_session)。"""
     reg = _reg(tmp_path)
@@ -29,14 +35,27 @@ def test_active_reuse_renames_without_new_session(tmp_path):
     assert len(reg.list_tasks()) == 1  # 没有新增记录
 
 
-def test_closed_then_recreate(tmp_path):
-    """close 后同对话再 create → 新记录覆盖(旧会话保留在 kimi 侧)。"""
+def test_active_reuse_updates_goal(tmp_path):
+    reg = _reg(tmp_path)
+    reg.create("cc_dialog_1", "任务A", kimi_session_id="session_1", goal="旧目标")
+    reg.create("cc_dialog_1", "任务B", goal="新目标")
+    assert reg.get("cc_dialog_1").goal == "新目标"
+
+
+def test_closed_then_recreate_archives_old(tmp_path):
+    """close 后同对话再 create → 旧记录归档(旧 kimi sid 保留可回看),新记录登记。"""
     reg = _reg(tmp_path)
     reg.create("cc_dialog_1", "任务A", kimi_session_id="session_1")
     reg.close("cc_dialog_1")
     entry = reg.create("cc_dialog_1", "任务B", kimi_session_id="session_2")
     assert entry.status == "active"
     assert entry.session_id == "session_2"
+    # 归档记录保留旧 sid,与当前记录并存(列表共 2 条,closed 那条是旧会话)
+    items = reg.list_tasks()
+    assert len(items) == 2
+    archived = next(d for d in items if d["status"] == "closed")
+    assert archived["session_id"] == "session_1"
+    assert archived["task_name"] == "任务A"
 
 
 def test_empty_name_rejected(tmp_path):
@@ -67,6 +86,29 @@ def test_persist_and_reload(tmp_path):
     TaskRegistry(path).create("cc_dialog_1", "任务A", kimi_session_id="session_1")
     reg2 = TaskRegistry(path)
     assert reg2.get("cc_dialog_1").session_id == "session_1"
+
+
+def test_persist_goal_and_archive_survive_reload(tmp_path):
+    path = tmp_path / ".advisor-tasks.json"
+    reg = TaskRegistry(path)
+    reg.create("cc_1", "任务A", kimi_session_id="session_1", goal="目标X")
+    reg.close("cc_1")
+    reg.create("cc_1", "任务B", kimi_session_id="session_2")
+    reg2 = TaskRegistry(path)
+    assert reg2.get("cc_1").session_id == "session_2"
+    archived = [d for d in reg2.list_tasks() if d["status"] == "closed"]
+    assert archived and archived[0]["session_id"] == "session_1"
+    assert archived[0]["goal"] == "目标X"
+
+
+def test_update_kimi_session(tmp_path):
+    reg = _reg(tmp_path)
+    reg.create("cc_dialog_1", "任务A", kimi_session_id="session_old")
+    assert reg.update_kimi_session("cc_dialog_1", "session_new") is True
+    assert reg.get("cc_dialog_1").session_id == "session_new"
+    assert reg.update_kimi_session("不存在", "x") is False
+    reg.close("cc_dialog_1")
+    assert reg.update_kimi_session("cc_dialog_1", "y") is False  # closed 不更新
 
 
 def test_list_sorted_newest_first(tmp_path):
@@ -100,3 +142,25 @@ def test_corrupted_file_backed_up(tmp_path):
     reg = TaskRegistry(path)
     assert reg.list_tasks() == []
     assert (tmp_path / ".advisor-tasks.json.bak").exists()
+
+
+def test_lock_file_created_on_write(tmp_path):
+    """写操作会创建 <path>.lock 锁文件(锁本身由 OS 在进程退出时释放)。"""
+    reg = _reg(tmp_path)
+    reg.create("cc_dialog_1", "任务A", kimi_session_id="session_1")
+    assert (tmp_path / ".advisor-tasks.json.lock").exists()
+
+
+def test_two_registries_do_not_lose_writes(tmp_path):
+    """多进程模拟:两个 registry 实例(各持内存视图)交错写,锁内重读避免互相覆盖。"""
+    path = tmp_path / ".advisor-tasks.json"
+    reg_a = TaskRegistry(path)
+    reg_b = TaskRegistry(path)
+    reg_a.create("cc_A", "任务A", kimi_session_id="session_a")
+    reg_b.create("cc_B", "任务B", kimi_session_id="session_b")
+    # 若 B 全量覆盖 A 的写入,A 记录会丢;锁内重读应保留两条
+    assert reg_b.get("cc_A") is not None
+    assert reg_b.get("cc_B") is not None
+    reloaded = TaskRegistry(path)
+    assert reloaded.get("cc_A").session_id == "session_a"
+    assert reloaded.get("cc_B").session_id == "session_b"

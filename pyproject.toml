@@ -20,3 +20,8 @@ include = ["advisor_mcp*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# e2e 走真实 kimi CLI(需登录态),默认排除;手动运行: pytest -m e2e
+addopts = ["-m", "not e2e"]
+markers = [
+    "e2e: 端到端验证,需要真实 kimi CLI 与登录态(手动运行)",
+]
