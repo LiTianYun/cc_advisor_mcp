@@ -34,6 +34,9 @@ class KimiClient:
                 cwd=str(self._cwd),
                 capture_output=True,
                 text=True,
+                # Windows 默认 cp936 解不了 kimi 的 UTF-8 JSON · 显式 UTF-8 不依赖调用方 -X utf8
+                encoding="utf-8",
+                errors="replace",
                 timeout=self._timeout,
             )
         except FileNotFoundError:

@@ -59,6 +59,20 @@ def test_start_session_no_hint_raises(tmp_path):
             c.start_session(agent="advisor-mcp", goal="目标")
 
 
+def test_run_uses_utf8_encoding(tmp_path):
+    """Windows 默认 cp936 解不了 kimi 的 UTF-8 JSON · 必须显式 UTF-8 解码(回归测试)。"""
+    c = _client(tmp_path)
+    kwargs = {}
+
+    def spy(args, **kw):
+        kwargs.update(kw)
+        return _fake_run(RESUME_HINT_SAMPLE)
+
+    with mock.patch("subprocess.run", side_effect=spy):
+        c.start_session(agent="advisor-mcp", goal="目标")
+    assert kwargs.get("encoding") == "utf-8"
+
+
 def test_default_bin_uses_which(tmp_path, monkeypatch):
     # Windows 上 kimi 是 .cmd/.EXE shim · 默认 bin 走 shutil.which 解析完整路径
     monkeypatch.setattr("shutil.which", lambda name: "C:\\fake\\kimi.EXE")
