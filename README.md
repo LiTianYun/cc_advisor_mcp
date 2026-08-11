@@ -1,19 +1,23 @@
 # advisor-mcp
 
-Claude Code(便宜执行者)通过 MCP 指挥 kimi code CLI(贵顾问 · 任务级会话记忆)在
-蓝图 / 破局 / 验收三唤醒点把关。省钱:贵模型只在关键点进场。
+Claude Code(便宜执行者)通过 MCP 指挥 kimi code CLI(贵顾问 · 对话级会话记忆)在
+蓝图 / 破局 / 验收三唤醒点把关。省钱:贵模型只在关键点进场 + 同一对话复用同一
+kimi 会话(上下文延续,不重复喂历史)。
 
 ## 架构
 
 ```
-Claude Code (DeepSeek · 执行者)
-   │ stdio MCP
+CC 对话 (session_id,由 UserPromptSubmit hook 落盘)
+   │ stdio MCP · 绑定表 <cwd>/.advisor-tasks.json(键 = CC 对话 session_id)
    ▼
-advisor-mcp server · 绑定表 <cwd>/.advisor-tasks.json
+advisor-mcp server
    │ kimi -S <session_id> -p <msg> --output-format stream-json
    ▼
-kimi 会话 (~/.kimi-code/sessions/ · 任务级记忆)
+kimi 会话 (~/.kimi-code/sessions/ · 对话级记忆)
 ```
+
+对话级绑定:一个 CC 对话(恢复/重启不换 session_id)对应一个 kimi 顾问会话。
+同一对话内多次 create 只改名不复开会话,consult 默认走当前绑定。
 
 ## 安装
 
@@ -23,36 +27,100 @@ python -m pip install -e ".[dev]"
 python -m advisor_mcp.install_agent   # 装顾问人格到 ~/.kimi-code/agents/advisor-mcp/
 ```
 
-## 接线(在你的目标工程里)
+注意:kimi ≥0.34 的 agent 文件必须带 YAML frontmatter(`name`/`description`),
+否则被发现时静默跳过——`kimi_agent/system.md` 已带,重装即可。
 
-1. Claude Code 的 MCP 配置指向本 server:`advisor-mcp`(stdio;`cwd` 设为你的工程目录)
-2. 把 `templates/CLAUDE.md` 的内容并入你的项目 CLAUDE.md(纪律 ①)
-3. 把 `templates/commands/*.md` 复制到你的 `.claude/commands/`(纪律 ② · /advisor /blueprint /review)
-4. 把 `templates/settings.json` 并入你的 `.claude/settings.json`(纪律 ③ · ask 权限)
+## 全局生效(推荐,用户级)
+
+一次性配置到用户级,所有工程自动启用顾问纪律;不需要逐工程接线。
+
+```bash
+# ① 注册 MCP server 到用户级配置(写入 ~/.claude.json 顶层 mcpServers)
+claude mcp add -s user advisor-mcp -- python -m advisor_mcp.server
+claude mcp get advisor-mcp      # 应显示 Scope: User config / Status: ✔ Connected
+```
+
+② 装对话标识 hook(对话级绑定的前提):把 `templates/hook.py` 复制到
+`~/.claude/advisor-hook.py`,并在用户级 `~/.claude/settings.json` 的
+`hooks.UserPromptSubmit` 数组里**追加**一条(不动已有条目):
+
+```json
+{
+  "hooks": [
+    { "type": "command", "command": "python 'C:/Users/L/.claude/advisor-hook.py'", "timeout": 10 }
+  ]
+}
+```
+
+hook 在每次你发消息时把当前对话的 `session_id` 写入
+`~/.claude/advisor-current-session.json`;MCP server 读它做绑定键。
+
+③ 把 `templates/CLAUDE.md` 的「顾问纪律(advisor-mcp)」一节追加到 `~/.claude/CLAUDE.md`(纪律 ① · 三个唤醒点 + 复用纪律 + 成本纪律)。
+
+④ 把 `templates/commands/*.md` 复制到 `~/.claude/commands/`(纪律 ② · /advisor /blueprint /review 全局可用):
+
+```bash
+mkdir -p ~/.claude/commands
+cp templates/commands/*.md ~/.claude/commands/
+```
+
+⑤ 把 `templates/settings.json` 的 `permissions` 块并入 `~/.claude/settings.json`,并在 `env` 块加
+`"MCP_TOOL_TIMEOUT": "600000"`(兜底:深度咨询超过 CC 的 120s 观察点时会转后台继续跑,
+这个值保证不被更早 abort;纪律 ③ · 4 个工具中 3 个需要 ask 确认,list 免确认):
+
+```json
+"permissions": {
+  "allow": ["mcp__advisor-mcp__advisor_list_tasks"],
+  "ask": [
+    "mcp__advisor-mcp__advisor_create_task",
+    "mcp__advisor-mcp__advisor_consult",
+    "mcp__advisor-mcp__advisor_close_task"
+  ]
+}
+```
+
+注意:settings.json 若已有 env / hooks / 其他字段,合并时不要覆盖,只新增 `permissions` 和 hook 条目。
+
+## 工程级接线(不用全局时)
+
+1. MCP 配置指向本 server:`advisor-mcp`(stdio;`cwd` 设为你的工程目录)
+2. 项目 CLAUDE.md 并入 `templates/CLAUDE.md`
+3. `templates/commands/*.md` 复制到项目 `.claude/commands/`
+4. `templates/settings.json` 的 permissions 并入项目 `.claude/settings.json`
+5. hook 仍需装(用户级或项目级 settings.json),对话级绑定依赖它
+
+### cwd 说明
+
+用户级注册时**不要指定 `cwd`**。stdio MCP 子进程继承 Claude Code 启动时的工作目录,
+绑定表(`.advisor-tasks.json`)落在每个工程的根目录,按工程天然隔离。hook 文件里
+记录了 cwd,MCP server 只认与自己工作目录一致的会话标识(防跨工程误绑)。
 
 ## 工具
 
 | 工具 | 作用 |
 |---|---|
-| advisor_create_task | 开任务:建 kimi 顾问会话(agent=advisor-mcp)+ 绑定 task_id(中文短名) |
-| advisor_consult | 续聊;mode 可选 blueprint/unstick/review(自动带指令前缀) |
-| advisor_list_tasks | 列出绑定(查询免确认) |
-| advisor_close_task | 标记完成 |
+| advisor_create_task | 登记本对话的顾问会话:已有绑定则复用(改名),force_new=True 才新开 kimi 会话 |
+| advisor_consult | 续聊(默认当前对话绑定);mode 可选 blueprint/unstick/review(自动带指令前缀);task_id 可显式指定其他会话 |
+| advisor_list_tasks | 列出本工程绑定(会话名 / 状态 / kimi 会话) |
+| advisor_close_task | 关闭当前对话(或 task_id 指定)的绑定,会话保留在 kimi 侧可回看 |
 
 ## 手动验证矩阵(验收标准)
 
 | # | 场景 | 预期 |
 |---|---|---|
 | 1 | create → consult 两次 | 第二次顾问记得第一轮上下文(跨轮记忆) |
-| 2 | consult(mode=blueprint) | 输出为施工单结构(清单/禁区/顺序/验收标准) |
-| 3 | 同名 create | 拒绝并提示复用 |
-| 4 | server 重启后 list_tasks | 绑定恢复,consult 继续可用 |
-| 5 | 其他工程裸跑 `kimi` | 行为不变(advisor-mcp agent 不影响 default) |
+| 2 | 同对话二次 create | 复用同一 kimi 会话(只改名,不新开) |
+| 3 | consult(mode=blueprint) | 输出为施工单结构(清单/禁区/顺序/验收标准) |
+| 4 | resume 会话后 consult | 绑定延续(session_id 不变) |
+| 5 | 同工程双窗口各 create/consult | 两个 CC 对话各绑各的,互不串 |
 | 6 | `/blueprint` slash command | 完整流程走通(create→consult→执行) |
 | 7 | CC 中调用 advisor_consult | ask 权限弹窗出现,批准才执行 |
-| 8 | `kimi doctor` | agent 发现顺序确认 advisor-mcp 无冲突 |
+| 8 | 其他工程裸跑 `kimi` | 行为不变(advisor-mcp agent 不影响 default) |
 
 ## 已知取舍
 
 - `kimi -p` 无权限位:顾问会话能改文件,靠人格指令 + CC 纪律约束(设计决策 C)
 - stream-json 无 reasoning 事件:顾问"思考过程"不可转发,在场感只到工具动作粒度
+- 同工程双窗口并行时,两个窗口的 hook 写同一文件、后写者胜——双窗口各自主导会话
+  不受影响(各绑各的),但若一个窗口误读了另一个窗口刚写的标识,用 task_id 显式
+  指定即可纠正
