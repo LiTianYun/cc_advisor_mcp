@@ -3,7 +3,7 @@ name = "advisor-mcp"
 version = "0.1.0"
 description = "Claude Code orchestrates kimi code CLI as task-bound advisor (MCP)"
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.26.0"]
+dependencies = ["mcp>=1.26,<2"]
 
 [project.scripts]
 advisor-mcp = "advisor_mcp.server:main"
