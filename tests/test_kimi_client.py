@@ -24,7 +24,8 @@ def _fake_run(stdout: str = "", stderr: str = "", rc: int = 0) -> mock.Mock:
 
 
 def _client(tmp_path: Path) -> KimiClient:
-    return KimiClient(cwd=tmp_path)
+    # 显式指定 kimi_bin · 测试关注命令构造,不依赖机器上 which 解析
+    return KimiClient(kimi_bin="kimi", cwd=tmp_path)
 
 
 def test_start_session_extracts_session_id(tmp_path):
@@ -56,6 +57,21 @@ def test_start_session_no_hint_raises(tmp_path):
                     return_value=_fake_run('{"role":"assistant","content":"2"}\n')):
         with pytest.raises(KimiError, match="session_id"):
             c.start_session(agent="advisor-mcp", goal="目标")
+
+
+def test_default_bin_uses_which(tmp_path, monkeypatch):
+    # Windows 上 kimi 是 .cmd/.EXE shim · 默认 bin 走 shutil.which 解析完整路径
+    monkeypatch.setattr("shutil.which", lambda name: "C:\\fake\\kimi.EXE")
+    c = KimiClient(cwd=tmp_path)
+    calls = {}
+
+    def spy(args, **kw):
+        calls["args"] = args
+        return _fake_run(RESUME_HINT_SAMPLE)
+
+    with mock.patch("subprocess.run", side_effect=spy):
+        c.start_session(agent="advisor-mcp", goal="g")
+    assert calls["args"][0] == "C:\\fake\\kimi.EXE"
 
 
 def test_consult_command_uses_session(tmp_path):
