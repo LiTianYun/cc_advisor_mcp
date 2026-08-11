@@ -52,8 +52,9 @@ claude mcp get advisor-mcp      # 应显示 Scope: User config / Status: ✔ Con
 }
 ```
 
-hook 在每次你发消息时把当前对话的 `session_id` 写入
-`~/.claude/advisor-current-session.json`;MCP server 读它做绑定键。
+hook 在每次你发消息时把当前对话的 `session_id` 按工作目录 hash 写入
+`~/.claude/advisor-current-session-<hash>.json`(多窗口各写各的文件,互不覆盖);
+MCP server 按自己 cwd 算同样的 hash 读对应文件做绑定键。
 
 ③ 把 `templates/CLAUDE.md` 的「顾问纪律(advisor-mcp)」一节追加到 `~/.claude/CLAUDE.md`(纪律 ① · 三个唤醒点 + 复用纪律 + 成本纪律)。
 
@@ -121,6 +122,6 @@ cp templates/commands/*.md ~/.claude/commands/
 
 - `kimi -p` 无权限位:顾问会话能改文件,靠人格指令 + CC 纪律约束(设计决策 C)
 - stream-json 无 reasoning 事件:顾问"思考过程"不可转发,在场感只到工具动作粒度
-- 同工程双窗口并行时,两个窗口的 hook 写同一文件、后写者胜——双窗口各自主导会话
-  不受影响(各绑各的),但若一个窗口误读了另一个窗口刚写的标识,用 task_id 显式
-  指定即可纠正
+- 会话标识按工作目录 hash 分文件,不同工程的多窗口互不覆盖;仅**同工程双窗口**
+  共享同一 hash 文件(后写者胜)——双窗口各自 create 会覆盖对方绑定,若误读用
+  task_id 显式指定即可纠正

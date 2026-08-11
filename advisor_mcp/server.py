@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -23,21 +25,20 @@ DISCIPLINE_HINT = (
     "开新顾问会话才需要 create(默认复用当前会话,force_new 才新开)。"
 )
 
-CURRENT_SESSION_FILE = Path.home() / ".claude" / "advisor-current-session.json"
+def _session_file_for(cwd: Path) -> Path:
+    """按规范化 cwd 的 hash 定位本窗口的会话标识文件(与 hook 端算法一致,多窗口不互覆)。"""
+    key = hashlib.sha256(os.path.normcase(str(Path(cwd).resolve())).encode("utf-8")).hexdigest()[:8]
+    return Path.home().joinpath(".claude", f"advisor-current-session-{key}.json")
 
 
 def _current_cc_session(ctx: dict) -> str | None:
-    """读 hook 维护的当前 CC 对话标识;hook 文件里的 cwd 与 server 工作目录一致才认。"""
+    """读 hook 维护的当前 CC 对话标识(按 cwd hash 定位本窗口的文件)。"""
     path = ctx["current_session_file"]
     try:
         d = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:
         return None
-    try:
-        same_cwd = Path(d.get("cwd", "")).resolve() == Path(ctx["cwd"]).resolve()
-    except Exception:
-        same_cwd = False
-    return d.get("session_id") if same_cwd else None
+    return d.get("session_id") or None
 
 
 def build_server(cwd: Path | None = None) -> FastMCP:
@@ -47,7 +48,7 @@ def build_server(cwd: Path | None = None) -> FastMCP:
         "kimi": KimiClient(cwd=cwd),
         "registry": TaskRegistry(cwd / ".advisor-tasks.json"),
         "cwd": cwd,
-        "current_session_file": CURRENT_SESSION_FILE,
+        "current_session_file": _session_file_for(cwd),
     }
     mcp = FastMCP("advisor-mcp")
 

@@ -11,6 +11,7 @@ from advisor_mcp.server import (
     _current_cc_session,
     _list_impl,
     _resolve_entry,
+    _session_file_for,
 )
 
 
@@ -32,18 +33,24 @@ def ctx(tmp_path):
     }
 
 
-def test_current_session_matches_cwd(ctx):
+def test_current_session_reads_injected_file(ctx):
     assert _current_cc_session(ctx) == "cc_dialog_1"
-
-
-def test_current_session_rejects_other_cwd(ctx, tmp_path):
-    ctx["cwd"] = tmp_path.parent
-    assert _current_cc_session(ctx) is None
 
 
 def test_current_session_missing_file(ctx):
     ctx["current_session_file"] = ctx["current_session_file"].with_suffix(".nope")
     assert _current_cc_session(ctx) is None
+
+
+def test_session_file_isolated_by_cwd(monkeypatch):
+    """不同工作目录定位不同会话文件(hook 与 server 算法一致,多窗口不互覆)。"""
+    monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: __import__("pathlib").Path("C:/fakehome")))
+    f1 = _session_file_for(__import__("pathlib").Path("C:/WorkSpace/AI_TOOL/daemonkey-agent"))
+    f2 = _session_file_for(__import__("pathlib").Path("C:/A_KGDZ_SVN/APP/BMUTesterProject"))
+    assert f1 != f2
+    # 同一 cwd(含大小写/尾分隔符差异)定位同一文件
+    f3 = _session_file_for(__import__("pathlib").Path("c:/workspace/ai_tool/daemonkey-agent/"))
+    assert f1 == f3
 
 
 def test_create_task_starts_kimi_and_binds(ctx):
