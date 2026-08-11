@@ -1,7 +1,8 @@
 """advisor-mcp 的 UserPromptSubmit hook:把当前 CC 对话标识落盘,供 MCP server 做对话级绑定。
 
-按工作目录 hash 分文件写(~/.claude/advisor-current-session-<hash>.json),
-多窗口互不覆盖;server 端按自己 cwd 算同样的 hash 读对应文件。
+按「cwd hash + 会话前 8 位」分文件写(~/.claude/advisor-current-session-<hash>-<sid8>.json),
+每个 CC 窗口写各自文件,同工程双窗口互不覆盖;server 端按 cwd 前缀 glob 全部
+候选文件取最新(且校验 ts 未过期)作为当前对话标识。
 
 部署到 ~/.claude/advisor-hook.py,并在用户级 settings.json 的 UserPromptSubmit
 hooks 数组里追加一条:
@@ -15,16 +16,20 @@ import time
 from pathlib import Path
 
 
-def session_file_for(cwd: str) -> Path:
-    """按规范化 cwd 的 hash 定位本窗口的会话标识文件(与 server 端算法一致)。"""
+def session_file_for(cwd: str, session_id: str = "") -> Path:
+    """按规范化 cwd 的 hash + 会话前缀定位本窗口的会话标识文件(与 server 端算法一致)。"""
     key = hashlib.sha256(os.path.normcase(str(Path(cwd).resolve())).encode("utf-8")).hexdigest()[:8]
-    return Path.home().joinpath(".claude", f"advisor-current-session-{key}.json")
+    name = f"advisor-current-session-{key}"
+    if session_id:
+        name += f"-{session_id[:8]}"
+    return Path.home().joinpath(".claude", f"{name}.json")
 
 
 def main() -> None:
-    """读 hook 事件 JSON(session_id/cwd),按 cwd 分文件写入摘要。
+    """读 hook 事件 JSON(session_id/cwd),按 cwd hash + 会话分文件写入摘要。
 
-    MCP server 读同算法文件做对话级绑定;解析或写盘失败不影响主流程。
+    同时删除同 cwd 的 legacy 单文件(旧版命名),避免它凭借旧 mtime 抢占新文件;
+    解析或写盘失败不影响主流程。
     """
     try:
         d = json.load(sys.stdin)
@@ -32,9 +37,13 @@ def main() -> None:
         return
     out = {"session_id": d.get("session_id") or "", "cwd": d.get("cwd") or "", "ts": time.time()}
     try:
-        target = session_file_for(d.get("cwd") or "")
+        target = session_file_for(d.get("cwd") or "", d.get("session_id") or "")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+        # legacy 单文件只可能来自旧版 hook,删掉避免旧 mtime 干扰新 glob 取最新
+        legacy = session_file_for(d.get("cwd") or "")
+        if legacy != target:
+            legacy.unlink(missing_ok=True)
     except Exception:
         pass
 

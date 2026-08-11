@@ -2,20 +2,25 @@
 
 工具:advisor_create_task / advisor_consult / advisor_list_tasks / advisor_close_task。
 对话级绑定:CC 对话 session_id(UserPromptSubmit hook 写入的
-~/.claude/advisor-current-session.json)→ kimi 会话;绑定表落盘在启动 cwd 的
-.advisor-tasks.json(按工程隔离)。
+~/.claude/advisor-current-session-<cwd_hash>-<sid8>.json)→ kimi 会话;
+绑定表落盘在启动 cwd 的 .advisor-tasks.json(按工程隔离)。
+
+多窗口:每个 CC 窗口的 hook 按 cwd hash + 会话前 8 位写各自文件,互不覆盖;
+server 按 cwd 前缀 glob 全部候选文件,取 mtime 最新且未过期(ts ≤ TTL)的
+那个作为当前对话标识 —— 同工程双窗口不再后写者胜。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from advisor_mcp.kimi_client import KimiClient
+from advisor_mcp.kimi_client import KimiClient, SessionLostError
 from advisor_mcp.prompts import ADVISOR_AGENT_NAME, build_consult_message
 from advisor_mcp.task_registry import TaskEntry, TaskRegistry
 
@@ -25,20 +30,60 @@ DISCIPLINE_HINT = (
     "开新顾问会话才需要 create(默认复用当前会话,force_new 才新开)。"
 )
 
-def _session_file_for(cwd: Path) -> Path:
-    """按规范化 cwd 的 hash 定位本窗口的会话标识文件(与 hook 端算法一致,多窗口不互覆)。"""
-    key = hashlib.sha256(os.path.normcase(str(Path(cwd).resolve())).encode("utf-8")).hexdigest()[:8]
-    return Path.home().joinpath(".claude", f"advisor-current-session-{key}.json")
+# hook 会话标识文件目录(与 templates/hook.py 保持一致)
+CURRENT_SESSION_DIR = Path.home() / ".claude"
+# 会话标识文件超过该时长视为过期(CC 崩溃残留的旧文件不再被认领)
+SESSION_TTL_SEC = 3600
+
+
+def _session_key(cwd: Path) -> str:
+    """规范化 cwd 的 hash(hook 与 server 算法必须一致,大小写/尾分隔符不敏感)。"""
+    return hashlib.sha256(os.path.normcase(str(Path(cwd).resolve())).encode("utf-8")).hexdigest()[:8]
+
+
+def _session_file_for(cwd: Path, session_id: str = "") -> Path:
+    """定位某窗口(或 legacy 无后缀)的会话标识文件,与 hook 端算法一致。"""
+    name = f"advisor-current-session-{_session_key(cwd)}"
+    if session_id:
+        name += f"-{session_id[:8]}"
+    return CURRENT_SESSION_DIR / f"{name}.json"
+
+
+def _session_files_for(cwd: Path, session_dir: Path) -> list[Path]:
+    """当前 cwd 的全部候选会话标识文件(按 mtime 最新在前)。
+
+    同时匹配新命名(<key>-<sid8>.json)与 legacy 命名(<key>.json),平滑过渡。
+    """
+    key = _session_key(cwd)
+    matches = list(session_dir.glob(f"advisor-current-session-{key}.json"))
+    matches += list(session_dir.glob(f"advisor-current-session-{key}-*.json"))
+
+    def _mtime(p: Path) -> float:
+        """取 mtime 用于排序;文件恰好被删时按 0 排(不会当选)。"""
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(matches, key=_mtime, reverse=True)
 
 
 def _current_cc_session(ctx: dict) -> str | None:
-    """读 hook 维护的当前 CC 对话标识(按 cwd hash 定位本窗口的文件)。"""
-    path = ctx["current_session_file"]
-    try:
-        d = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return d.get("session_id") or None
+    """读 hook 维护的当前 CC 对话标识:按 cwd 前缀取最新未过期文件(sid 后缀窗口隔离)。"""
+    for path in _session_files_for(Path(ctx["cwd"]), Path(ctx["session_dir"])):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue  # 坏文件跳过,继续看下一个候选
+        try:
+            if time.time() - float(d.get("ts") or 0) > SESSION_TTL_SEC:
+                continue  # 过期文件(窗口崩溃残留)不认
+        except ValueError:
+            continue
+        sid = d.get("session_id") or ""
+        if sid:
+            return sid
+    return None
 
 
 def build_server(cwd: Path | None = None) -> FastMCP:
@@ -48,7 +93,7 @@ def build_server(cwd: Path | None = None) -> FastMCP:
         "kimi": KimiClient(cwd=cwd),
         "registry": TaskRegistry(cwd / ".advisor-tasks.json"),
         "cwd": cwd,
-        "current_session_file": _session_file_for(cwd),
+        "session_dir": CURRENT_SESSION_DIR,
     }
     mcp = FastMCP("advisor-mcp")
 
@@ -84,12 +129,13 @@ def _create_task_impl(ctx: dict, task_name: str, goal: str, context: str = "",
     if not cc_sid:
         raise ValueError(
             "读不到当前 CC 对话标识 · 需要 UserPromptSubmit hook 维护 "
-            "~/.claude/advisor-current-session.json(见 README 全局安装步骤)"
+            f"~/.claude/advisor-current-session-<cwd_hash>[-<sid8>].json"
+            "(见 README 全局安装步骤)"
         )
     entry = reg.get(cc_sid)
     if entry is not None and entry.status == "active" and not force_new:
         # 对话级复用:同一对话内改名即可,不新建 kimi 会话(省一次 start_session)
-        new: TaskEntry = reg.create(cc_sid, task_name)
+        new: TaskEntry = reg.create(cc_sid, task_name, goal=goal)
         return (
             f"✅ 已复用当前对话的顾问会话,任务名更新为【{new.task_name}】\n"
             f"顾问记得本对话全部上下文,直接 advisor_consult 即可。\n"
@@ -99,7 +145,7 @@ def _create_task_impl(ctx: dict, task_name: str, goal: str, context: str = "",
     if context.strip():
         parts.append(f"【补充背景】\n{context.strip()}")
     kimi_sid = kimi.start_session(agent=ADVISOR_AGENT_NAME, goal="\n\n".join(parts))
-    entry = reg.create(cc_sid, task_name, kimi_sid)
+    entry = reg.create(cc_sid, task_name, kimi_sid, goal="\n\n".join(parts))
     return (
         f"✅ 顾问会话已创建:【{entry.task_name}】· kimi 会话 {entry.session_id[:20]}…\n"
         f"后续咨询直接 advisor_consult(默认走本对话绑定,顾问记得上下文)。\n"
@@ -116,17 +162,50 @@ def _resolve_entry(ctx: dict, task_id: str) -> TaskEntry | None:
     return reg.get(cc_sid) if cc_sid else None
 
 
+def _relink_session(ctx: dict, entry: TaskEntry) -> TaskEntry:
+    """顾问会话失效重建:以持久化 goal 为目标开新会话,更新绑定表并返回新记录。
+
+    原 kimi 会话已不可用,新会话不带历史 → goal 里注明"前情丢失",让顾问知道。
+    """
+    kimi: KimiClient = ctx["kimi"]
+    reg: TaskRegistry = ctx["registry"]
+    goal = entry.goal or entry.task_name
+    new_sid = kimi.start_session(
+        agent=ADVISOR_AGENT_NAME,
+        goal=f"【会话重建】原顾问会话已失效,前情丢失。任务:{goal}",
+    )
+    reg.update_kimi_session(entry.cc_session_id, new_sid)
+    new_entry = reg.get(entry.cc_session_id)
+    if new_entry is None:
+        raise ValueError("会话重建后绑定表丢失 · 请重新 advisor_create_task")
+    return new_entry
+
+
 def _consult_impl(ctx: dict, message: str, mode: str = "", task_id: str = "") -> str:
-    """续聊:定位绑定 → 拼 mode 前缀 → 调 kimi → 返回文本 + 动作摘要。"""
+    """续聊:定位绑定 → 拼 mode 前缀 → 调 kimi → 返回文本 + 动作摘要。
+
+    顾问会话失效(SessionLostError)时自动重建并重试一次,结果带重建提示。
+    """
     reg: TaskRegistry = ctx["registry"]
     kimi: KimiClient = ctx["kimi"]
     entry = _resolve_entry(ctx, task_id)
     if entry is None or entry.status == "closed":
         raise ValueError("没有可用顾问绑定 · 先 advisor_create_task 建立(默认复用当前对话)")
     payload = build_consult_message(message, mode)
-    res = kimi.consult(entry.session_id, payload)
+    rebuilt = False
+    try:
+        res = kimi.consult(entry.session_id, payload)
+    except SessionLostError:
+        # 顾问会话已失效:重建并重试一次(原上下文丢失,goal 回喂背景)
+        entry = _relink_session(ctx, entry)
+        res = kimi.consult(entry.session_id, payload)
+        rebuilt = True
     reg.touch(entry.cc_session_id)
     lines = [res["text"] or "(顾问没有输出)"]
+    if rebuilt:
+        lines.append(
+            "⚠ 顾问会话曾失效,已自动重建(原上下文丢失,顾问按任务目标重新开局)"
+        )
     if res.get("actions"):
         acts = " · ".join(f"{a['name']}{'✓' if a['ok'] else '✗'}" for a in res["actions"])
         lines.append(f"_顾问动作: {acts}_")

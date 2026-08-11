@@ -2,3 +2,5 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
+# 绑定表为运行时产物,含 kimi 会话 id,不入版本库(含衍生文件)
+.advisor-tasks.json*
