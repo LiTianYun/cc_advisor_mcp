@@ -68,11 +68,14 @@ cp templates/commands/*.md ~/.claude/commands/
 
 ⑤ 把 `templates/settings.json` 的 `permissions` 块并入 `~/.claude/settings.json`,并在 `env` 块加
 `"MCP_TOOL_TIMEOUT": "600000"`(兜底:深度咨询超过 CC 的 120s 观察点时会转后台继续跑,
-这个值保证不被更早 abort;纪律 ③ · 4 个工具中 3 个需要 ask 确认,list 免确认):
+这个值保证不被更早 abort;纪律 ③ · 5 个工具中 3 个需要 ask 确认,list/poll 免确认):
 
 ```json
 "permissions": {
-  "allow": ["mcp__advisor-mcp__advisor_list_tasks"],
+  "allow": [
+    "mcp__advisor-mcp__advisor_list_tasks",
+    "mcp__advisor-mcp__advisor_poll"
+  ],
   "ask": [
     "mcp__advisor-mcp__advisor_create_task",
     "mcp__advisor-mcp__advisor_consult",
@@ -102,9 +105,22 @@ cp templates/commands/*.md ~/.claude/commands/
 | 工具 | 作用 |
 |---|---|
 | advisor_create_task | 登记本对话的顾问会话:已有绑定则复用(改名),force_new=True 才新开 kimi 会话 |
-| advisor_consult | 续聊(默认当前对话绑定);mode 可选 blueprint/unstick/review(自动带指令前缀);task_id 可显式指定其他会话 |
+| advisor_consult | 续聊(默认当前对话绑定),**异步发起**:立即返回任务号,用 advisor_poll 查结果;mode 可选 blueprint/unstick/review(自动带指令前缀);task_id 可显式指定其他会话 |
+| advisor_poll | 查咨询任务状态:⏳ 运行中(已耗时) / ✅ 结果 / ❌ 失败原因 |
 | advisor_list_tasks | 列出本工程绑定(会话名 / 状态 / kimi 会话) |
 | advisor_close_task | 关闭当前对话(或 task_id 指定)的绑定,会话保留在 kimi 侧可回看 |
+
+## 异步咨询(poll)
+
+`advisor_consult` 只做同步校验(绑定存在、mode 合法),随后后台线程跑 kimi,立即返回
+`⏳ 咨询已发起 #t1`。之后用 `advisor_poll("t1")` 轮询:
+
+- 运行中:`⏳ 顾问仍在思考(已 34s)· 稍后再 poll`
+- 完成:顾问的完整答复(含重建提示/工具动作摘要)
+- 失败:`❌ 咨询失败: <原因>`
+
+任务表存在 server 进程内,重启后需重新发起咨询。consult 保持 ask 权限
+(花钱的操作要确认),poll 免确认(纯查询)。
 
 ## 手动验证矩阵(验收标准)
 

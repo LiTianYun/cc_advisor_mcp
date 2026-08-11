@@ -9,6 +9,8 @@ kimi 是贵顾问,只在三唤醒点进场。执行是你(主对话)的活:
 复用纪律(对话级绑定):
 - 同一 CC 对话内 `advisor_create_task` 默认复用当前 kimi 会话(改名即可,上下文延续);
   只有明确要新开顾问会话时才 `force_new=True`。
+- `advisor_consult` 是异步的:立即返回任务号 #t<n>,**必须接着 `advisor_poll('t<n>')` 取回结果**,
+  不要等 consult 本身返回长文;轮询间隔随意(poll 免确认)。顾问完成前可先干别的活。
 - `advisor_consult` 默认走当前对话绑定,直接发消息即可,不需要 task_id。
 - 多会话/双窗口场景才用 `task_id` 显式指定(先 `advisor_list_tasks` 查会话名)。
 - 对话收尾用 `advisor_close_task`(默认当前对话),下次 create 自然新开。

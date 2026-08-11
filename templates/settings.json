@@ -1,6 +1,9 @@
 {
   "permissions": {
-    "allow": ["mcp__advisor-mcp__advisor_list_tasks"],
+    "allow": [
+      "mcp__advisor-mcp__advisor_list_tasks",
+      "mcp__advisor-mcp__advisor_poll"
+    ],
     "ask": [
       "mcp__advisor-mcp__advisor_create_task",
       "mcp__advisor-mcp__advisor_consult",

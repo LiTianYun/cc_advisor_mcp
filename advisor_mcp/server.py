@@ -1,6 +1,6 @@
 """advisor-mcp:Claude Code ↔ kimi code CLI(顾问)的 MCP server。
 
-工具:advisor_create_task / advisor_consult / advisor_list_tasks / advisor_close_task。
+工具:advisor_create_task / advisor_consult(异步) / advisor_poll / advisor_list_tasks / advisor_close_task。
 对话级绑定:CC 对话 session_id(UserPromptSubmit hook 写入的
 ~/.claude/advisor-current-session-<cwd_hash>-<sid8>.json)→ kimi 会话;
 绑定表落盘在启动 cwd 的 .advisor-tasks.json(按工程隔离)。
@@ -12,15 +12,18 @@ server 按 cwd 前缀 glob 全部候选文件,取 mtime 最新且未过期(ts �
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
+import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from advisor_mcp.kimi_client import KimiClient, SessionLostError
+from advisor_mcp.kimi_client import KimiClient, KimiError, SessionLostError
 from advisor_mcp.prompts import ADVISOR_AGENT_NAME, build_consult_message
 from advisor_mcp.task_registry import TaskEntry, TaskRegistry
 
@@ -34,6 +37,16 @@ DISCIPLINE_HINT = (
 CURRENT_SESSION_DIR = Path.home() / ".claude"
 # 会话标识文件超过该时长视为过期(CC 崩溃残留的旧文件不再被认领)
 SESSION_TTL_SEC = 3600
+
+
+@dataclass
+class ConsultTask:
+    """一次异步咨询任务的状态(进程内,随 server 生命周期)。"""
+    task_id: str
+    status: str = "running"      # running | done | failed
+    result: str = ""
+    error: str = ""
+    started_at: float = field(default_factory=time.time)
 
 
 def _session_key(cwd: Path) -> str:
@@ -94,6 +107,8 @@ def build_server(cwd: Path | None = None) -> FastMCP:
         "registry": TaskRegistry(cwd / ".advisor-tasks.json"),
         "cwd": cwd,
         "session_dir": CURRENT_SESSION_DIR,
+        "tasks": {},
+        "task_counter": itertools.count(1),
     }
     mcp = FastMCP("advisor-mcp")
 
@@ -104,8 +119,13 @@ def build_server(cwd: Path | None = None) -> FastMCP:
 
     @mcp.tool()
     def advisor_consult(message: str, mode: str = "", task_id: str = "") -> str:
-        """向顾问发消息(默认当前对话的绑定会话,顾问记得上文)。mode 可选:blueprint 出施工单 / unstick 破局 / review 验收。task_id 可显式指定其他会话。"""
+        """发起咨询(异步):立即返回任务号,用 advisor_poll 查结果。mode 可选:blueprint 出施工单 / unstick 破局 / review 验收。task_id 可显式指定其他会话。"""
         return _consult_impl(ctx, message, mode, task_id)
+
+    @mcp.tool()
+    def advisor_poll(task_id: str) -> str:
+        """查询咨询任务状态:⏳ 运行中(已耗时)/ ✅ 结果 / ❌ 失败。"""
+        return _poll_impl(ctx, task_id)
 
     @mcp.tool()
     def advisor_list_tasks() -> str:
@@ -181,35 +201,67 @@ def _relink_session(ctx: dict, entry: TaskEntry) -> TaskEntry:
     return new_entry
 
 
-def _consult_impl(ctx: dict, message: str, mode: str = "", task_id: str = "") -> str:
-    """续聊:定位绑定 → 拼 mode 前缀 → 调 kimi → 返回文本 + 动作摘要。
-
-    顾问会话失效(SessionLostError)时自动重建并重试一次,结果带重建提示。
-    """
+def _run_consult(ctx: dict, entry: TaskEntry, payload: str, task: ConsultTask) -> None:
+    """后台线程执行 kimi 咨询,结果/错误写回任务状态(不抛异常,防线程静默死)。"""
     reg: TaskRegistry = ctx["registry"]
     kimi: KimiClient = ctx["kimi"]
+    rebuilt = False
+    try:
+        try:
+            res = kimi.consult(entry.session_id, payload)
+        except SessionLostError:
+            # 顾问会话已失效:重建并重试一次(原上下文丢失,goal 回喂背景)
+            entry = _relink_session(ctx, entry)
+            res = kimi.consult(entry.session_id, payload)
+            rebuilt = True
+        reg.touch(entry.cc_session_id)
+        lines = [res["text"] or "(顾问没有输出)"]
+        if rebuilt:
+            lines.append(
+                "⚠ 顾问会话曾失效,已自动重建(原上下文丢失,顾问按任务目标重新开局)"
+            )
+        if res.get("actions"):
+            acts = " · ".join(f"{a['name']}{'✓' if a['ok'] else '✗'}" for a in res["actions"])
+            lines.append(f"_顾问动作: {acts}_")
+        task.result = "\n\n".join(lines)
+        task.status = "done"
+    except KimiError as e:
+        task.status = "failed"
+        task.error = str(e)
+    except Exception as e:  # 兜底:任何意外错误都落到任务状态,不吞也不炸线程
+        task.status = "failed"
+        task.error = f"{type(e).__name__}: {e}"
+
+
+def _consult_impl(ctx: dict, message: str, mode: str = "", task_id: str = "") -> str:
+    """发起异步咨询:同步校验绑定与 mode,提交后台线程,立即返回任务号。
+
+    深咨询可能超过 CC 的工具调用观察点,异步化让主对话先去干别的,
+    用 advisor_poll 轮询结果。
+    """
     entry = _resolve_entry(ctx, task_id)
     if entry is None or entry.status == "closed":
         raise ValueError("没有可用顾问绑定 · 先 advisor_create_task 建立(默认复用当前对话)")
-    payload = build_consult_message(message, mode)
-    rebuilt = False
-    try:
-        res = kimi.consult(entry.session_id, payload)
-    except SessionLostError:
-        # 顾问会话已失效:重建并重试一次(原上下文丢失,goal 回喂背景)
-        entry = _relink_session(ctx, entry)
-        res = kimi.consult(entry.session_id, payload)
-        rebuilt = True
-    reg.touch(entry.cc_session_id)
-    lines = [res["text"] or "(顾问没有输出)"]
-    if rebuilt:
-        lines.append(
-            "⚠ 顾问会话曾失效,已自动重建(原上下文丢失,顾问按任务目标重新开局)"
+    payload = build_consult_message(message, mode)  # mode 非法在这里抛(提交前快速失败)
+    n = next(ctx["task_counter"])
+    task = ConsultTask(task_id=f"t{n}")
+    ctx["tasks"][task.task_id] = task
+    threading.Thread(target=_run_consult, args=(ctx, entry, payload, task), daemon=True).start()
+    return f"⏳ 咨询已发起 #{task.task_id} · 顾问思考中,用 advisor_poll('{task.task_id}') 查结果"
+
+
+def _poll_impl(ctx: dict, task_id: str) -> str:
+    """查询咨询任务:运行中(已耗时)/ 完成(结果)/ 失败(错误)。"""
+    task: ConsultTask | None = ctx["tasks"].get(task_id.strip())
+    if task is None:
+        raise ValueError(
+            f"任务不存在: {task_id} · 任务表只存当前 server 进程发起的咨询,重启后需重新发起"
         )
-    if res.get("actions"):
-        acts = " · ".join(f"{a['name']}{'✓' if a['ok'] else '✗'}" for a in res["actions"])
-        lines.append(f"_顾问动作: {acts}_")
-    return "\n\n".join(lines)
+    if task.status == "running":
+        return f"⏳ 顾问仍在思考(已 {int(time.time() - task.started_at)}s)· 稍后再 poll"
+    if task.status == "failed":
+        return f"❌ 咨询失败: {task.error}"
+    return task.result
 
 
 def _list_impl(ctx: dict) -> str:
