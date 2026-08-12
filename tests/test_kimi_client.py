@@ -46,8 +46,21 @@ def _popen(proc: FakeProc) -> mock.patch:
 def test_start_session_extracts_session_id(tmp_path):
     c = _client(tmp_path)
     with _popen(FakeProc(out_lines=RESUME_HINT_SAMPLE.splitlines())):
-        sid = c.start_session(agent="advisor-mcp", goal="目标")
-    assert sid == "session_123"
+        res = c.start_session(agent="advisor-mcp", goal="目标")
+    assert res["session_id"] == "session_123"
+
+
+def test_start_session_returns_first_answer(tmp_path):
+    """建会话与首答一次完成:返回的 text 是创建时顾问的回答(自动绑定的数据源)。"""
+    c = _client(tmp_path)
+    out = [
+        '{"role":"meta","type":"session.resume_hint","session_id":"session_abc"}',
+        '{"role":"assistant","content":"方案已出"}',
+    ]
+    with _popen(FakeProc(out_lines=out)):
+        res = c.start_session(agent="advisor-mcp", goal="出方案")
+    assert res["session_id"] == "session_abc"
+    assert res["text"] == "方案已出"
 
 
 def test_start_session_command_shape(tmp_path):

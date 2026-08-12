@@ -7,7 +7,9 @@
   3. 绑定表落盘 1 条记录,任务名已更新,kimi session_id 不变
   4. consult 追问暗号:顾问记得第一轮上下文(证明复用的是同一会话)
 """
+import itertools
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -15,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from advisor_mcp.kimi_client import KimiClient
-from advisor_mcp.server import _consult_impl, _create_task_impl, _session_key
+from advisor_mcp.server import _consult_impl, _create_task_impl, _poll_impl, _session_key
 from advisor_mcp.task_registry import TaskRegistry
 
 pytestmark = pytest.mark.e2e
@@ -48,9 +50,9 @@ def test_dialog_reuse_and_memory(tmp_path):
 
     def counting_start(*a, **kw):
         calls["n"] += 1
-        sid = real_start(*a, **kw)
-        calls["sids"].append(sid)
-        return sid
+        res = real_start(*a, **kw)
+        calls["sids"].append(res["session_id"])
+        return res
 
     kimi.start_session = counting_start
     ctx = {
@@ -58,6 +60,8 @@ def test_dialog_reuse_and_memory(tmp_path):
         "registry": TaskRegistry(tmp_path / ".advisor-tasks.json"),
         "cwd": tmp_path,
         "session_dir": session_dir,
+        "tasks": {},
+        "task_counter": itertools.count(1),
     }
 
     # 1) 第一次 create(真实建 kimi 会话,目标里埋暗号)
@@ -70,8 +74,13 @@ def test_dialog_reuse_and_memory(tmp_path):
     out2 = _create_task_impl(ctx, "改名后的任务", goal="不应被发送的新目标")
     sid2 = ctx["registry"].get(fake_cc_sid).session_id
 
-    # 3) consult 追问暗号(验证复用的会话确实记得上下文)
-    ans = _consult_impl(ctx, "刚才让你记住的暗号是什么?只回答暗号本身。")
+    # 3) consult 追问暗号(异步发起 → poll 取回,验证复用的会话确实记得上下文)
+    out3 = _consult_impl(ctx, "刚才让你记住的暗号是什么?只回答暗号本身。")
+    tid = re.search(r"#(t\d+)", out3).group(1)
+    end = time.time() + 700
+    while ctx["tasks"][tid].status == "running" and time.time() < end:
+        time.sleep(5)
+    ans = _poll_impl(ctx, tid)
 
     # ---- 断言 ----
     assert calls["n"] == 1, f"start_session 被调了 {calls['n']} 次(应为 1 次)"
