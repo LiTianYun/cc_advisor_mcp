@@ -5,9 +5,13 @@
 ~/.claude/advisor-current-session-<cwd_hash>-<sid8>.json)→ kimi 会话;
 绑定表落盘在启动 cwd 的 .advisor-tasks.json(按工程隔离)。
 
-多窗口:每个 CC 窗口的 hook 按 cwd hash + 会话前 8 位写各自文件,互不覆盖;
-server 按 cwd 前缀 glob 全部候选文件,取 mtime 最新且未过期(ts ≤ TTL)的
-那个作为当前对话标识 —— 同工程双窗口不再后写者胜。
+多窗口:每个 CC 窗口的 hook 按事件 cwd hash + 会话前 8 位写各自文件,互不覆盖;
+server glob 全部候选文件,按文件内容里的 cwd 是否与 server 同工程(祖先/后代)过滤,
+取 mtime 最新的那个作为当前对话标识 —— 崩溃残留的旧文件 mtime 必然最旧,不会当选,
+无需额外超时机制;子目录(build 等)窗口写出的文件,工程根目录的 server 也能认领。
+
+自动绑定:consult 无需先 create —— 有绑定(当前对话 ↔ kimi 会话)直接续聊;
+没有就自动建新 kimi 会话(goal=消息,建会话与首答一次完成)并记录绑定。
 """
 from __future__ import annotations
 
@@ -29,14 +33,12 @@ from advisor_mcp.task_registry import TaskEntry, TaskRegistry
 
 DISCIPLINE_HINT = (
     "顾问贵,只在三唤醒点进场:开工前出蓝图(blueprint)/ 连续失败破局(unstick)/ 交付前验收(review)。"
-    "执行是你(主对话)的活。同一对话内咨询默认走当前绑定,直接 consult 即可;"
-    "开新顾问会话才需要 create(默认复用当前会话,force_new 才新开)。"
+    "执行是你(主对话)的活。直接 consult 即可:有绑定自动续聊,无绑定自动开新会话;"
+    "显式改名/重开会话(force_new)才需要 create。"
 )
 
 # hook 会话标识文件目录(与 templates/hook.py 保持一致)
 CURRENT_SESSION_DIR = Path.home() / ".claude"
-# 会话标识文件超过该时长视为过期(CC 崩溃残留的旧文件不再被认领)
-SESSION_TTL_SEC = 3600
 
 
 @dataclass
@@ -62,14 +64,32 @@ def _session_file_for(cwd: Path, session_id: str = "") -> Path:
     return CURRENT_SESSION_DIR / f"{name}.json"
 
 
-def _session_files_for(cwd: Path, session_dir: Path) -> list[Path]:
-    """当前 cwd 的全部候选会话标识文件(按 mtime 最新在前)。
+def _same_project(a: Path, b: Path) -> bool:
+    """两个路径互为祖先/后代即视为同一工程。
 
-    同时匹配新命名(<key>-<sid8>.json)与 legacy 命名(<key>.json),平滑过渡。
+    覆盖「hook 事件 cwd 是工程子目录(如 build/Desktop_Qt_...-Release)」的窗口:
+    server 在工程根,cwd hash 前缀对不上,但会话文件内容里记录的 cwd 仍属本工程。
     """
-    key = _session_key(cwd)
-    matches = list(session_dir.glob(f"advisor-current-session-{key}.json"))
-    matches += list(session_dir.glob(f"advisor-current-session-{key}-*.json"))
+    ra, rb = Path(a).resolve(), Path(b).resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _session_files_for(cwd: Path, session_dir: Path) -> list[Path]:
+    """本工程的全部候选会话标识文件(按 mtime 最新在前)。
+
+    不 glob cwd hash 前缀(那会漏掉子目录窗口写出的文件),而是 glob 全部候选,
+    按文件内容里记录的 cwd 与 server cwd 是否同工程过滤 —— 跨工程文件不认。
+    """
+    matches: list[Path] = []
+    for p in session_dir.glob("advisor-current-session-*.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue  # 坏文件跳过,继续看下一个候选
+        cwd_field = d.get("cwd") or ""
+        if cwd_field and not _same_project(Path(cwd_field), cwd):
+            continue  # 其他工程的窗口文件不认(防跨工程误绑)
+        matches.append(p)
 
     def _mtime(p: Path) -> float:
         """取 mtime 用于排序;文件恰好被删时按 0 排(不会当选)。"""
@@ -82,17 +102,12 @@ def _session_files_for(cwd: Path, session_dir: Path) -> list[Path]:
 
 
 def _current_cc_session(ctx: dict) -> str | None:
-    """读 hook 维护的当前 CC 对话标识:按 cwd 前缀取最新未过期文件(sid 后缀窗口隔离)。"""
+    """读 hook 维护的当前 CC 对话标识:取 mtime 最新的候选文件(最近发言的窗口)。"""
     for path in _session_files_for(Path(ctx["cwd"]), Path(ctx["session_dir"])):
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             continue  # 坏文件跳过,继续看下一个候选
-        try:
-            if time.time() - float(d.get("ts") or 0) > SESSION_TTL_SEC:
-                continue  # 过期文件(窗口崩溃残留)不认
-        except ValueError:
-            continue
         sid = d.get("session_id") or ""
         if sid:
             return sid
@@ -147,9 +162,22 @@ def _create_task_impl(ctx: dict, task_name: str, goal: str, context: str = "",
     kimi: KimiClient = ctx["kimi"]
     cc_sid = _current_cc_session(ctx)
     if not cc_sid:
+        # 找不到时列出候选文件现状,便于自查(hook 未跑/事件 cwd 异于本工程/全部过期)
+        hints = []
+        for p in sorted(Path(ctx["session_dir"]).glob("advisor-current-session-*.json")):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            try:
+                age = int(time.time() - float(d.get("ts") or 0))
+            except ValueError:
+                age = -1
+            hints.append(f"{p.name}(cwd={d.get('cwd') or '?'},ts={age}s前)")
+        hint = "候选文件:\n" + "\n".join(hints) if hints else "无任何会话标识文件"
         raise ValueError(
             "读不到当前 CC 对话标识 · 需要 UserPromptSubmit hook 维护 "
-            f"~/.claude/advisor-current-session-<cwd_hash>[-<sid8>].json"
+            f"~/.claude/advisor-current-session-<cwd_hash>[-<sid8>].json\n{hint}\n"
             "(见 README 全局安装步骤)"
         )
     entry = reg.get(cc_sid)
@@ -164,8 +192,8 @@ def _create_task_impl(ctx: dict, task_name: str, goal: str, context: str = "",
     parts = [goal.strip()]
     if context.strip():
         parts.append(f"【补充背景】\n{context.strip()}")
-    kimi_sid = kimi.start_session(agent=ADVISOR_AGENT_NAME, goal="\n\n".join(parts))
-    entry = reg.create(cc_sid, task_name, kimi_sid, goal="\n\n".join(parts))
+    started = kimi.start_session(agent=ADVISOR_AGENT_NAME, goal="\n\n".join(parts))
+    entry = reg.create(cc_sid, task_name, started["session_id"], goal="\n\n".join(parts))
     return (
         f"✅ 顾问会话已创建:【{entry.task_name}】· kimi 会话 {entry.session_id[:20]}…\n"
         f"后续咨询直接 advisor_consult(默认走本对话绑定,顾问记得上下文)。\n"
@@ -190,11 +218,11 @@ def _relink_session(ctx: dict, entry: TaskEntry) -> TaskEntry:
     kimi: KimiClient = ctx["kimi"]
     reg: TaskRegistry = ctx["registry"]
     goal = entry.goal or entry.task_name
-    new_sid = kimi.start_session(
+    started = kimi.start_session(
         agent=ADVISOR_AGENT_NAME,
         goal=f"【会话重建】原顾问会话已失效,前情丢失。任务:{goal}",
     )
-    reg.update_kimi_session(entry.cc_session_id, new_sid)
+    reg.update_kimi_session(entry.cc_session_id, started["session_id"])
     new_entry = reg.get(entry.cc_session_id)
     if new_entry is None:
         raise ValueError("会话重建后绑定表丢失 · 请重新 advisor_create_task")
@@ -234,20 +262,54 @@ def _run_consult(ctx: dict, entry: TaskEntry, payload: str, task: ConsultTask) -
 
 
 def _consult_impl(ctx: dict, message: str, mode: str = "", task_id: str = "") -> str:
-    """发起异步咨询:同步校验绑定与 mode,提交后台线程,立即返回任务号。
+    """发起异步咨询:同步校验 mode 与当前对话标识,提交后台线程,立即返回任务号。
 
+    有绑定自动续聊;无绑定自动开新 kimi 会话并记录(建会话与首答一次完成)。
     深咨询可能超过 CC 的工具调用观察点,异步化让主对话先去干别的,
     用 advisor_poll 轮询结果。
     """
-    entry = _resolve_entry(ctx, task_id)
-    if entry is None or entry.status == "closed":
-        raise ValueError("没有可用顾问绑定 · 先 advisor_create_task 建立(默认复用当前对话)")
     payload = build_consult_message(message, mode)  # mode 非法在这里抛(提交前快速失败)
+    entry = _resolve_entry(ctx, task_id)
     n = next(ctx["task_counter"])
     task = ConsultTask(task_id=f"t{n}")
     ctx["tasks"][task.task_id] = task
+    if entry is None or entry.status == "closed":
+        # 无可用绑定:自动新建 kimi 会话(goal=消息,首答即咨询结果),需当前对话标识
+        cc_sid = _current_cc_session(ctx)
+        if not cc_sid:
+            del ctx["tasks"][task.task_id]
+            raise ValueError(
+                "读不到当前 CC 对话标识 · 需要 UserPromptSubmit hook 维护 "
+                "~/.claude/advisor-current-session-<cwd_hash>[-<sid8>].json(见 README 安装步骤)"
+            )
+        threading.Thread(target=_run_auto_consult, args=(ctx, cc_sid, payload, task), daemon=True).start()
+        return f"⏳ 咨询已发起 #{task.task_id}(自动建会话)· 顾问思考中,用 advisor_poll('{task.task_id}') 查结果"
     threading.Thread(target=_run_consult, args=(ctx, entry, payload, task), daemon=True).start()
     return f"⏳ 咨询已发起 #{task.task_id} · 顾问思考中,用 advisor_poll('{task.task_id}') 查结果"
+
+
+def _run_auto_consult(ctx: dict, cc_sid: str, payload: str, task: ConsultTask) -> None:
+    """后台线程:自动建 kimi 会话(goal=消息)拿首答,记录绑定,结果写回任务。"""
+    reg: TaskRegistry = ctx["registry"]
+    kimi: KimiClient = ctx["kimi"]
+    try:
+        started = kimi.start_session(agent=ADVISOR_AGENT_NAME, goal=payload)
+        # 绑定记录:task_name 取消息前 12 字(短),goal 持久化供会话失效时重建
+        entry = reg.create(cc_sid, (payload or "顾问咨询")[:12], started["session_id"], goal=payload)
+        reg.touch(entry.cc_session_id)
+        lines = [started["text"] or "(顾问没有输出)"]
+        if started.get("actions"):
+            acts = " · ".join(f"{a['name']}{'✓' if a['ok'] else '✗'}" for a in started["actions"])
+            lines.append(f"_顾问动作: {acts}_")
+        lines.append("🆕 已自动新建顾问会话并记录绑定,下次 consult 自动续聊")
+        task.result = "\n\n".join(lines)
+        task.status = "done"
+    except KimiError as e:
+        task.status = "failed"
+        task.error = str(e)
+    except Exception as e:  # 兜底:任何意外错误都落到任务状态,不吞也不炸线程
+        task.status = "failed"
+        task.error = f"{type(e).__name__}: {e}"
 
 
 def _poll_impl(ctx: dict, task_id: str) -> str:

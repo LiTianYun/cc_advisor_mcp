@@ -126,32 +126,13 @@ class KimiClient:
             return "".join(b.get("text", "") for b in content if isinstance(b, dict))
         return str(content or "")
 
-    def start_session(self, agent: str, goal: str) -> str:
-        """创建带 agent 身份的新会话,返回 session_id。
+    def _extract_result(self, events: list[dict]) -> dict:
+        """从事件列表提取 {text, actions}(consult 与 start_session 共用)。
 
-        --agent 与 -S 互斥 → 不指定 session id,让 kimi 自建;
-        session_id 从输出的 session.resume_hint 事件提取。
-        """
-        out = self._run(["--agent", agent, "-p", goal, "--output-format", "stream-json"])
-        for evt in self._parse_events(out):
-            if evt.get("role") == "meta" and evt.get("type") == "session.resume_hint":
-                sid = evt.get("session_id", "")
-                if sid:
-                    return sid
-        raise KimiError("kimi 未返回 session_id · 无法建立任务绑定")
-
-    def consult(self, session_id: str, message: str) -> dict:
-        """在指定会话续聊,返回 {text, actions}。
-
-        - 目标会话已失效(清理/过期)抛 SessionLostError,由调用方决定重建
         - text:    最终 assistant 文本拼接
         - actions: 工具动作摘要 [{name, ok, result}] · ok 优先取 tool 事件
           结构化 is_error 字段,缺省按内容前缀兜底
         """
-        out = self._run(["-S", session_id, "-p", message, "--output-format", "stream-json"])
-        if re.search(SESSION_LOST_RE, out):
-            raise SessionLostError(f"顾问会话已失效:{session_id} · 需要重建")
-        events = self._parse_events(out)
         text_parts: list[str] = []
         actions: list[dict] = []
         pending: dict[str, dict] = {}  # tool_call_id → action 节点 · 等 tool 事件回填
@@ -177,3 +158,33 @@ class KimiClient:
                         ("Error", "error", "❌", "失败"))
                     node["result"] = content[:150]
         return {"text": "\n\n".join(text_parts), "actions": actions}
+
+    def start_session(self, agent: str, goal: str) -> dict:
+        """创建带 agent 身份的新会话,返回 {session_id, text, actions}。
+
+        --agent 与 -S 互斥 → 不指定 session id,让 kimi 自建;
+        session_id 从输出的 session.resume_hint 事件提取;text/actions 是本次
+        创建的首答 —— 建会话与首次咨询一次完成,不重复调用。
+        """
+        out = self._run(["--agent", agent, "-p", goal, "--output-format", "stream-json"])
+        events = self._parse_events(out)
+        sid = ""
+        for evt in events:
+            if evt.get("role") == "meta" and evt.get("type") == "session.resume_hint":
+                sid = evt.get("session_id", "")
+                if sid:
+                    break
+        if not sid:
+            raise KimiError("kimi 未返回 session_id · 无法建立任务绑定")
+        res = self._extract_result(events)
+        return {"session_id": sid, "text": res["text"], "actions": res["actions"]}
+
+    def consult(self, session_id: str, message: str) -> dict:
+        """在指定会话续聊,返回 {text, actions}。
+
+        目标会话已失效(清理/过期)抛 SessionLostError,由调用方决定重建。
+        """
+        out = self._run(["-S", session_id, "-p", message, "--output-format", "stream-json"])
+        if re.search(SESSION_LOST_RE, out):
+            raise SessionLostError(f"顾问会话已失效:{session_id} · 需要重建")
+        return self._extract_result(self._parse_events(out))

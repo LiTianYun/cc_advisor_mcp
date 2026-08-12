@@ -1,8 +1,8 @@
 """advisor-mcp 的 UserPromptSubmit hook:把当前 CC 对话标识落盘,供 MCP server 做对话级绑定。
 
-按「cwd hash + 会话前 8 位」分文件写(~/.claude/advisor-current-session-<hash>-<sid8>.json),
-每个 CC 窗口写各自文件,同工程双窗口互不覆盖;server 端按 cwd 前缀 glob 全部
-候选文件取最新(且校验 ts 未过期)作为当前对话标识。
+按「事件 cwd hash + 会话前 8 位」分文件写(~/.claude/advisor-current-session-<hash>-<sid8>.json),
+每个 CC 窗口写各自文件,同工程双窗口互不覆盖;server 端 glob 全部候选文件,
+按文件内容里的 cwd 与 server 是否同工程(祖先/后代)过滤,取最新作为当前对话标识(无超时机制,崩溃残留靠 mtime 排序兜底)。
 
 部署到 ~/.claude/advisor-hook.py,并在用户级 settings.json 的 UserPromptSubmit
 hooks 数组里追加一条:
