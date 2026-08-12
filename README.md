@@ -17,7 +17,7 @@ kimi 会话 (~/.kimi-code/sessions/ · 对话级记忆)
 ```
 
 对话级绑定:一个 CC 对话(恢复/重启不换 session_id)对应一个 kimi 顾问会话。
-同一对话内多次 create 只改名不复开会话,consult 默认走当前绑定。
+consult 自动判定:有绑定直接续聊,无绑定自动开新 kimi 会话并记录 —— 无需先 create。
 
 ## 安装
 
@@ -52,10 +52,12 @@ claude mcp get advisor-mcp      # 应显示 Scope: User config / Status: ✔ Con
 }
 ```
 
-hook 在每次你发消息时把当前对话的 `session_id` 按「cwd hash + 会话前 8 位」写入
+hook 在每次你发消息时把当前对话的 `session_id` 按「事件 cwd hash + 会话前 8 位」写入
 `~/.claude/advisor-current-session-<hash>-<sid8>.json`(每个 CC 窗口写各自文件,
-同工程双窗口也互不覆盖);MCP server 按自己 cwd 算同样的 hash 前缀 glob 全部
-候选文件,取 mtime 最新且未过期(ts ≤ 1h,防崩溃残留)的那个做绑定键。
+同工程双窗口也互不覆盖);MCP server glob 全部候选文件,按文件内容里记录的 cwd
+与 server 是否同工程(互为祖先/后代)过滤,取 mtime 最新的那个做绑定键
+(崩溃残留的旧文件 mtime 必然最旧,不会当选,无需超时机制)—— 在 build
+子目录里启动的窗口写出的文件,工程根目录的 server 同样认领。
 
 ③ 把 `templates/CLAUDE.md` 的「顾问纪律(advisor-mcp)」一节追加到 `~/.claude/CLAUDE.md`(纪律 ① · 三个唤醒点 + 复用纪律 + 成本纪律)。
 
@@ -104,8 +106,8 @@ cp templates/commands/*.md ~/.claude/commands/
 
 | 工具 | 作用 |
 |---|---|
-| advisor_create_task | 登记本对话的顾问会话:已有绑定则复用(改名),force_new=True 才新开 kimi 会话 |
-| advisor_consult | 续聊(默认当前对话绑定),**异步发起**:立即返回任务号,用 advisor_poll 查结果;mode 可选 blueprint/unstick/review(自动带指令前缀);task_id 可显式指定其他会话 |
+| advisor_consult | 咨询(默认当前对话绑定),**自动绑定**:有绑定续聊,无绑定自动建新 kimi 会话并记录(建会话与首答一次完成,不用先 create);**异步发起**:立即返回任务号,用 advisor_poll 查结果;mode 可选 blueprint/unstick/review(自动带指令前缀);task_id 可显式指定其他会话 |
+| advisor_create_task | 可选:显式登记/改名任务,预设 goal 背景,force_new=True 开新 kimi 会话(默认流程无需它) |
 | advisor_poll | 查咨询任务状态:⏳ 运行中(已耗时) / ✅ 结果 / ❌ 失败原因 |
 | advisor_list_tasks | 列出本工程绑定(会话名 / 状态 / kimi 会话) |
 | advisor_close_task | 关闭当前对话(或 task_id 指定)的绑定,会话保留在 kimi 侧可回看 |
@@ -139,12 +141,14 @@ cp templates/commands/*.md ~/.claude/commands/
 
 ## 自愈与防护
 
+- **自动绑定**:consult 无绑定(或绑定已 closed)时自动开新 kimi 会话并记录,
+  CC 无需先调 create;首答即咨询结果,不重复调用。
 - **会话失效自愈**:kimi 侧会话被清理后,consult 检测到 `Session "…" not found`
   会自动按绑定表里持久化的 goal 重建会话并重试一次,输出带重建提示(原上下文丢失)。
 - **双超时通道**:kimi 无任何输出超过 30s 报「首字节超时」;总时长 600s 兜底。
 - **绑定表多进程安全**:写操作(create/close/touch/重绑)在文件锁内先重读磁盘再写,
   同工程多窗口的多个 server 进程不会互相覆盖记录。
-- **closed 记录归档**:同对话 close 后再次 create,旧记录归档保留(旧 kimi sid 可回看),
+- **closed 记录归档**:同对话 close 后再次使用,旧记录归档保留(旧 kimi sid 可回看),
   不再被覆盖。
 
 ## 已知取舍
@@ -152,8 +156,19 @@ cp templates/commands/*.md ~/.claude/commands/
 - `kimi -p` 无权限位,且 `--plan` 与 `-p` 不兼容(实测):顾问会话能改文件,只能
   靠人格指令约束——system.md 已删除「对方要求实现时可直接改文件」条款,顾问只读不写
 - stream-json 无 reasoning 事件:顾问"思考过程"不可转发,在场感只到工具动作粒度
-- 会话标识按「cwd hash + 会话前 8 位」分文件,多窗口互不覆盖;server 取 mtime
-  最新者——同工程双窗口靠「consult 总紧跟本窗口最近一次发言」的启发式成立,
-  极端场景(另一窗口在你发言后、你 consult 前又发言)可能读错窗口,用 task_id
-  显式指定即可纠正
+- 会话标识按「事件 cwd hash + 会话前 8 位」分文件,多窗口互不覆盖;server 按
+  内容 cwd 同工程(祖先/后代)过滤后取 mtime 最新者——同工程双窗口靠
+  「consult 总紧跟本窗口最近一次发言」的启发式成立,极端场景(另一窗口在你
+  发言后、你 consult 前又发言)可能读错窗口,用 task_id 显式指定即可纠正
 - 会话失效自愈以「重建」实现:新 kimi 会话不带原上下文,只有 goal 回喂
+
+---
+
+## 变更日志
+
+<!-- 新条目添加在最上方 -->
+
+### 2026-08-12
+
+- **feat**: consult 自动绑定 — 免 create 直聊,无绑定自动建会话并记录,首答即结果(子目录窗口靠祖先/后代过滤认领,TTL 移除)(`advisor-mcp`)
+- **docs**: 同步自动绑定文档与顾问运行期纪律(poll 期间只监控、等回复)(`advisor-mcp`)
