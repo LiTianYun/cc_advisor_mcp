@@ -145,7 +145,8 @@ cp templates/commands/*.md ~/.claude/commands/
   CC 无需先调 create;首答即咨询结果,不重复调用。
 - **会话失效自愈**:kimi 侧会话被清理后,consult 检测到 `Session "…" not found`
   会自动按绑定表里持久化的 goal 重建会话并重试一次,输出带重建提示(原上下文丢失)。
-- **双超时通道**:kimi 无任何输出超过 30s 报「首字节超时」;总时长 600s 兜底。
+- **超时防护**:kimi 无任何输出超过 30s 报「首字节超时」(挂死兜底);总时长不设限,
+  深咨询可跑任意久,顾问一直在输出就一直等(poll 查询已耗时)。
 - **绑定表多进程安全**:写操作(create/close/touch/重绑)在文件锁内先重读磁盘再写,
   同工程多窗口的多个 server 进程不会互相覆盖记录。
 - **closed 记录归档**:同对话 close 后再次使用,旧记录归档保留(旧 kimi sid 可回看),
@@ -170,5 +171,6 @@ cp templates/commands/*.md ~/.claude/commands/
 
 ### 2026-08-12
 
+- **fix**: 取消 600s 总时长上限 — 深咨询误杀修复,等待不设限,首字节 30s 仍兜底挂死(`advisor-mcp`)
 - **feat**: consult 自动绑定 — 免 create 直聊,无绑定自动建会话并记录,首答即结果(子目录窗口靠祖先/后代过滤认领,TTL 移除)(`advisor-mcp`)
 - **docs**: 同步自动绑定文档与顾问运行期纪律(poll 期间只监控、等回复)(`advisor-mcp`)

@@ -207,6 +207,15 @@ def test_total_timeout_raises(tmp_path):
     assert proc.killed  # 超时后必须杀掉子进程
 
 
+def test_default_no_total_timeout(tmp_path):
+    """默认不设总时长上限:深咨询可跑任意久(wait 不带 timeout,等 kimi 自然结束)。"""
+    c = _client(tmp_path)
+    assert c._timeout is None
+    with _popen(FakeProc(out_lines=['{"role":"assistant","content":"深咨询答毕"}'])):
+        res = c.consult("session_123", "x")
+    assert res["text"] == "深咨询答毕"  # 不抛超时,正常取回结果
+
+
 def test_first_byte_timeout_raises(tmp_path):
     """kimi 无任何输出(首字节 30s 不出现)→ 快速失败并杀进程。"""
     c = _client(tmp_path, first_byte_sec=0.1)

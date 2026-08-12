@@ -20,8 +20,9 @@ from typing import Optional
 SESSION_LOST_RE = re.compile(r'Session "[^"]+" not found')
 # 首字节超时:kimi 长时间无任何输出时快速失败(默认 30s)
 FIRST_BYTE_SEC = 30
-# 总时长上限(深咨询最长等待,默认 600s)
-TOTAL_SEC = 600
+# 总时长上限:None = 不设限(深咨询可跑任意久,顾问可能边读工程边想,曾实测被 600s 误杀;
+# 挂死兜底靠首字节超时(30s 无输出即杀)+ 退出码)
+TOTAL_SEC = None
 
 
 class KimiError(Exception):
@@ -36,7 +37,7 @@ class KimiClient:
     """封装 kimi 子进程调用,返回解析后的结果。"""
 
     def __init__(self, kimi_bin: Optional[str] = None, cwd: Optional[Path] = None,
-                 timeout_sec: int = TOTAL_SEC,
+                 timeout_sec: Optional[int] = TOTAL_SEC,
                  first_byte_sec: int = FIRST_BYTE_SEC) -> None:
         # Windows 上 kimi 可能是 .cmd shim · 用 shutil.which 解析真实可执行名
         self._bin = kimi_bin or shutil.which("kimi") or "kimi"
@@ -48,7 +49,7 @@ class KimiClient:
         """跑 kimi 子进程,返回 stdout。
 
         双超时通道:Popen + 双读取线程,先等首字节(first_byte_sec,无输出即失败),
-        再等总时长(timeout_sec);找不到命令/超时/非零退出抛 KimiError。
+        再等总时长(timeout_sec,None=不设限);找不到命令/超时/非零退出抛 KimiError。
         """
         try:
             proc = subprocess.Popen(
@@ -91,8 +92,10 @@ class KimiClient:
             proc.kill()
             raise KimiError(f"kimi 首字节超时({self._first_byte_sec}s · 无任何输出)")
         try:
-            # 首字节已到,剩余时间按总时长剩余计算
-            proc.wait(timeout=max(1, self._timeout - (time.monotonic() - started)))
+            # 首字节已到,剩余时间按总时长剩余计算(None = 不设限,等 kimi 自然结束)
+            remaining = None if self._timeout is None else max(
+                1, self._timeout - (time.monotonic() - started))
+            proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             proc.kill()
             raise KimiError(f"kimi 超时({self._timeout}s)") from None
