@@ -5,8 +5,8 @@
 按文件内容里的 cwd 与 server 是否同工程(祖先/后代)过滤,取最新作为当前对话标识(无超时机制,崩溃残留靠 mtime 排序兜底)。
 
 部署到 ~/.claude/advisor-hook.py,并在用户级 settings.json 的 UserPromptSubmit
-hooks 数组里追加一条:
-    {"type": "command", "command": "python 'C:/Users/L/.claude/advisor-hook.py'", "timeout": 10}
+hooks 数组里追加一条(<home> 换成家目录绝对路径,JSON 里 ~ 不展开):
+    {"type": "command", "command": "python '<home>/.claude/advisor-hook.py'", "timeout": 10}
 """
 import hashlib
 import json

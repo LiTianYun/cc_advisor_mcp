@@ -47,10 +47,13 @@ claude mcp get advisor-mcp      # 应显示 Scope: User config / Status: ✔ Con
 ```json
 {
   "hooks": [
-    { "type": "command", "command": "python 'C:/Users/L/.claude/advisor-hook.py'", "timeout": 10 }
+    { "type": "command", "command": "python '<home>/.claude/advisor-hook.py'", "timeout": 10 }
   ]
 }
 ```
+
+`<home>` 换成你家目录的绝对路径(Windows 如 `C:/Users/<用户名>`;macOS/Linux 如
+`/home/<用户名>`;JSON 里 `~` 不会展开,必须写绝对路径)。
 
 hook 在每次你发消息时把当前对话的 `session_id` 按「事件 cwd hash + 会话前 8 位」写入
 `~/.claude/advisor-current-session-<hash>-<sid8>.json`(每个 CC 窗口写各自文件,
