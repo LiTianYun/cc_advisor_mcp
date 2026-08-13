@@ -144,6 +144,15 @@ def test_corrupted_file_backed_up(tmp_path):
     assert (tmp_path / ".advisor-tasks.json.bak").exists()
 
 
+def test_parent_dir_auto_created(tmp_path):
+    """绑定表父目录不存在时自动创建并正常读写(工程根下 .agent/ 场景)。"""
+    path = tmp_path / ".agent" / "advisor-tasks.json"
+    reg = TaskRegistry(path)
+    reg.create("cc_dialog_1", "任务A", kimi_session_id="session_1")
+    assert path.exists()
+    assert reg.get("cc_dialog_1").session_id == "session_1"
+
+
 def test_lock_file_created_on_write(tmp_path):
     """写操作会创建 <path>.lock 锁文件(锁本身由 OS 在进程退出时释放)。"""
     reg = _reg(tmp_path)

@@ -64,6 +64,9 @@ class TaskRegistry:
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
+        # 绑定表父目录可能尚不存在(如工程根下 .agent/):先创建,
+        # 锁文件(os.open)与落盘(tmp.replace)都依赖父目录存在
+        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, TaskEntry] = {}
         self._load()
 

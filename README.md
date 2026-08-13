@@ -8,7 +8,7 @@ kimi 会话(上下文延续,不重复喂历史)。
 
 ```
 CC 对话 (session_id,由 UserPromptSubmit hook 落盘)
-   │ stdio MCP · 绑定表 <cwd>/.advisor-tasks.json(键 = CC 对话 session_id)
+   │ stdio MCP · 绑定表 <cwd>/.agent/advisor-tasks.json(键 = CC 对话 session_id)
    ▼
 advisor-mcp server
    │ kimi -S <session_id> -p <msg> --output-format stream-json
@@ -102,7 +102,8 @@ cp templates/commands/*.md ~/.claude/commands/
 ### cwd 说明
 
 用户级注册时**不要指定 `cwd`**。stdio MCP 子进程继承 Claude Code 启动时的工作目录,
-绑定表(`.advisor-tasks.json`)落在每个工程的根目录,按工程天然隔离。hook 文件里
+绑定表(`.agent/advisor-tasks.json`,目录不存在自动创建)落在每个工程的根目录,
+按工程天然隔离。hook 文件里
 记录了 cwd,MCP server 只认与自己工作目录一致的会话标识(防跨工程误绑)。
 
 ## 工具
@@ -171,6 +172,10 @@ cp templates/commands/*.md ~/.claude/commands/
 ## 变更日志
 
 <!-- 新条目添加在最上方 -->
+
+### 2026-08-13
+
+- **feat**: 绑定表落盘移入 `.agent` 目录,不存在时自动创建(`advisor-mcp`)
 
 ### 2026-08-12
 

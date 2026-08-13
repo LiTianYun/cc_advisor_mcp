@@ -3,7 +3,7 @@
 工具:advisor_create_task / advisor_consult(异步) / advisor_poll / advisor_list_tasks / advisor_close_task。
 对话级绑定:CC 对话 session_id(UserPromptSubmit hook 写入的
 ~/.claude/advisor-current-session-<cwd_hash>-<sid8>.json)→ kimi 会话;
-绑定表落盘在启动 cwd 的 .advisor-tasks.json(按工程隔离)。
+绑定表落盘在启动 cwd 的 .agent/advisor-tasks.json(按工程隔离,目录不存在自动创建)。
 
 多窗口:每个 CC 窗口的 hook 按事件 cwd hash + 会话前 8 位写各自文件,互不覆盖;
 server glob 全部候选文件,按文件内容里的 cwd 是否与 server 同工程(祖先/后代)过滤,
@@ -119,7 +119,7 @@ def build_server(cwd: Path | None = None) -> FastMCP:
     cwd = Path(cwd) if cwd else Path.cwd()
     ctx: dict[str, Any] = {
         "kimi": KimiClient(cwd=cwd),
-        "registry": TaskRegistry(cwd / ".advisor-tasks.json"),
+        "registry": TaskRegistry(cwd / ".agent" / "advisor-tasks.json"),
         "cwd": cwd,
         "session_dir": CURRENT_SESSION_DIR,
         "tasks": {},
